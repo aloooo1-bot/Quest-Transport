@@ -1,0 +1,548 @@
+// Quest Transport — data model
+//
+// MVP runs on SQLite. The schema is written to migrate cleanly to Postgres
+// (e.g. Supabase): we avoid SQLite-only features, keep all "enums" as String
+// columns (allowed values are defined as TS unions in src/lib/constants.ts),
+// and use explicit relations. To move to Postgres, change `provider` to
+// "postgresql", point DATABASE_URL at your connection string, and run migrate.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Company profile + settings (singletons, id = 1)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model CompanyProfile {
+  id                 Int      @id @default(1)
+  legalName          String   @default("Quest Transport LLC")
+  dba                String?
+  mcNumber           String?
+  dotNumber          String?
+  scac               String?
+  phone              String?
+  email              String?
+  addressLine1       String?
+  addressLine2       String?
+  city               String?
+  state              String?
+  zip                String?
+  insuranceCarrier   String?
+  insurancePolicyNo  String?
+  cargoCoverage      Int?     // USD
+  liabilityCoverage  Int?     // USD
+  insuranceExpiresAt DateTime?
+  safetyRating       String?  // e.g. "Satisfactory"
+  // Notification preferences (also see PricingSettings for the rate engine knobs)
+  emailEnabled       Boolean  @default(true)
+  smsEnabled         Boolean  @default(false)
+  notifyEmail        String?
+  notifyPhone        String?
+  updatedAt          DateTime @updatedAt
+}
+
+// All knobs the rate engine + HOS feasibility check read from. Singleton id = 1.
+model PricingSettings {
+  id                   Int      @id @default(1)
+  // Global rate floors, all in $/mile. Lane rules and day-of-week adjustments
+  // override / shift these.
+  acceptFloorRpm       Float    @default(2.30) // offered RPM >= this => accept-eligible
+  counterFloorRpm      Float    @default(1.90) // between counter & accept floor => counter
+  counterRate          Float    @default(2.40) // the $/mile I'll counter at
+  // RPM basis: how trip_miles is defined for the offered_rpm calculation.
+  //   "ROUND_TRIP" = rate / full round-trip miles (loaded out + return) — all-in.
+  //   "LOADED"     = rate / loaded one-way miles — linehaul style.
+  rpmBasis             String   @default("ROUND_TRIP")
+  // Return/reposition factor: return miles estimated as loadedMiles * this.
+  // 1.0 = symmetric there-and-back. Bump up for typical deadhead reposition.
+  repositionFactor     Float    @default(1.0)
+  // Hours-of-service feasibility defaults (swappable for live ELD feeds later).
+  driveHoursLimit      Float    @default(11)
+  dutyHoursLimit       Float    @default(14)
+  avgSpeedMph          Float    @default(50)
+  appointmentDwellHours Float   @default(2) // load + unload / appointment time
+  // If true, a Decline returns a courtesy counter instead of a bare no.
+  declineSendsCounter  Boolean  @default(false)
+  updatedAt            DateTime @updatedAt
+
+  dowAdjustments DowAdjustment[]
+}
+
+// Day-of-week shifts applied to the resolved floors based on the pickup day.
+model DowAdjustment {
+  id                     Int   @id @default(autoincrement())
+  settingsId             Int   @default(1)
+  dayOfWeek              Int   // 0 = Sunday ... 6 = Saturday
+  acceptAdjustmentRpm    Float @default(0)
+  counterFloorAdjRpm     Float @default(0)
+  counterRateAdjRpm      Float @default(0)
+
+  settings PricingSettings @relation(fields: [settingsId], references: [id])
+
+  @@unique([settingsId, dayOfWeek])
+}
+
+// Per-lane overrides of the global floors. Most specific match wins (city > state).
+model LaneRule {
+  id             Int      @id @default(autoincrement())
+  label          String?
+  originState    String
+  originCity     String?
+  destState      String
+  destCity       String?
+  acceptFloorRpm Float
+  counterFloorRpm Float
+  counterRate    Float
+  priority       Int      @default(0) // higher wins on ties
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  @@index([originState, destState])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fleet — drivers + trucks (capacity units)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Driver {
+  id              Int      @id @default(autoincrement())
+  name            String
+  // payType: "OWNER_OP_80_20" | "COMPANY_60_40" | "OWNER_SELF"
+  payType         String   @default("OWNER_OP_80_20")
+  // Driver's share of gross linehaul as a percent (0-100). Defaults follow payType
+  // but can be overridden per driver. company keeps the remainder.
+  driverSplitPct  Float    @default(80)
+  homeCity        String?
+  homeState       String?
+  phone           String?
+  email           String?
+  cdlNumber       String?
+  cdlExpiresAt    DateTime?
+  medCardExpiresAt DateTime?
+  // Daily duty hours already used today — the per-driver input the owner sets so
+  // the HOS feasibility check knows what's left. Reset each day.
+  hoursUsedToday  Float    @default(0)
+  active          Boolean  @default(true)
+  notes           String?
+  createdAt       DateTime @default(now())
+
+  truck       Truck?       @relation("DriverTruck")
+  loads       Load[]
+  settlements Settlement[]
+}
+
+model Truck {
+  id             Int      @id @default(autoincrement())
+  unitNumber     String   @unique
+  label          String?
+  make           String?
+  model          String?
+  year           Int?
+  plate          String?
+  vin            String?
+  // equipmentType: "DRY_VAN" | "REEFER" | "FLATBED" | "STEP_DECK" | "OTHER"
+  equipmentType  String   @default("DRY_VAN")
+  homeCity       String?
+  homeState      String?
+  // status: "AVAILABLE" | "ON_LOAD" | "OUT_OF_SERVICE"  (ON_LOAD is also derived
+  // from active loads; OUT_OF_SERVICE is a manual override.)
+  status         String   @default("AVAILABLE")
+  // P&L cost inputs (per-truck reporting)
+  monthlyFinancing Float  @default(0) // truck note / lease per month
+  fixedMonthlyCost Float  @default(0) // insurance, permits, etc. per month
+  costPerMile      Float  @default(0) // fuel + maintenance + variable per mile
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  assignedDriverId Int?    @unique
+  assignedDriver   Driver? @relation("DriverTruck", fields: [assignedDriverId], references: [id])
+
+  loads        Load[]
+  maintenance  MaintenanceRecord[]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Brokers (CRM)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Broker {
+  id               Int      @id @default(autoincrement())
+  companyName      String
+  mcNumber         String?
+  dotNumber        String?
+  contactName      String?
+  contactEmail     String?
+  contactPhone     String?
+  addressLine1     String?
+  city             String?
+  state            String?
+  zip              String?
+  paymentTermsDays Int      @default(30)
+  factoringPreferred Boolean @default(false)
+  // FMCSA authority snapshot (refreshed via the FMCSA module).
+  // authorityStatus: "ACTIVE" | "INACTIVE" | "UNKNOWN"
+  authorityStatus  String   @default("UNKNOWN")
+  bondOnFile       Boolean  @default(false)
+  authorityCheckedAt DateTime?
+  authorityRaw     String?  // JSON blob of the last FMCSA response
+  // Manual quality flag the owner can set to prioritize good brokers.
+  // rating: "PREFERRED" | "NEUTRAL" | "CAUTION"  (defaults Neutral)
+  rating           String   @default("NEUTRAL")
+  notes            String?
+  createdAt        DateTime @default(now())
+
+  quotes   Quote[]
+  loads    Load[]
+  invoices Invoice[]
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Quotes (incoming broker offers) → triage
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Quote {
+  id            Int      @id @default(autoincrement())
+  // source: "PUBLIC_FORM" | "MANUAL"
+  source        String   @default("PUBLIC_FORM")
+  brokerId      Int?
+  // Snapshot of broker-supplied identity (public form may precede a CRM record).
+  brokerCompany String?
+  brokerContact String?
+  brokerEmail   String?
+  brokerPhone   String?
+  brokerMc      String?
+
+  originCity    String
+  originState   String
+  originZip     String?
+  destCity      String
+  destState     String
+  destZip       String?
+
+  equipmentType String  @default("DRY_VAN")
+  weightLbs     Int?
+  commodity     String?
+
+  pickupStart   DateTime?
+  pickupEnd     DateTime?
+  deliveryStart DateTime?
+  deliveryEnd   DateTime?
+
+  offeredRate   Float
+  // Mileage — loaded one-way and full round trip. Either may be entered manually
+  // or filled by the mileage provider. mileageSource: "GOOGLE"|"MANUAL"|"PCMILER"|"NONE"
+  loadedMiles   Float?
+  tripMiles     Float?
+  mileageSource String   @default("NONE")
+
+  // Rate-engine result (rate dimension only; capacity/HOS evaluated live).
+  // evaluation: "ACCEPT" | "COUNTER" | "DECLINE"
+  evaluation    String?
+  offeredRpm    Float?
+  recommendedCounterRate Float?  // total $ (counterRate * trip miles)
+  evaluationReason String?
+
+  // status: "NEW" | "COUNTERED" | "ACCEPTED" | "DECLINED" | "EXPIRED"
+  status        String   @default("NEW")
+  counterRateSent Float?
+  respondedAt   DateTime?
+  notes         String?
+  createdAt     DateTime @default(now())
+
+  broker Broker? @relation(fields: [brokerId], references: [id])
+  load   Load?
+
+  @@index([status])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Loads (live load lifecycle)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Load {
+  id            Int      @id @default(autoincrement())
+  loadNumber    String   @unique
+  quoteId       Int?     @unique
+  brokerId      Int?
+  driverId      Int?
+  truckId       Int?
+
+  originCity    String
+  originState   String
+  originZip     String?
+  destCity      String
+  destState     String
+  destZip       String?
+
+  equipmentType String   @default("DRY_VAN")
+  weightLbs     Int?
+  commodity     String?
+
+  loadedMiles   Float?
+  tripMiles     Float?
+  agreedRate    Float
+  ratePerMile   Float?   // agreedRate / (miles per rpmBasis), snapshot at creation
+
+  pickupStart   DateTime?
+  pickupEnd     DateTime?
+  deliveryStart DateTime?
+  deliveryEnd   DateTime?
+
+  // status: "ASSIGNED" | "IN_TRANSIT" | "DELIVERED" | "POD_RECEIVED"
+  //         | "INVOICED" | "PAID" | "CANCELLED"
+  status        String   @default("ASSIGNED")
+  deliveredAt   DateTime?
+  podReceivedAt DateTime?
+  notes         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  quote          Quote?           @relation(fields: [quoteId], references: [id])
+  broker         Broker?          @relation(fields: [brokerId], references: [id])
+  // Restrict: a driver/truck with loads can never be hard-deleted, so historical
+  // work records are never orphaned. The app archives (deactivates) them instead.
+  driver         Driver?          @relation(fields: [driverId], references: [id], onDelete: Restrict)
+  truck          Truck?           @relation(fields: [truckId], references: [id], onDelete: Restrict)
+  documents      Document[]
+  invoice        Invoice?
+  iftaMiles      IftaMile[]
+  settlementItem SettlementItem?
+
+  @@index([status])
+  @@index([driverId])
+  @@index([brokerId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Settlements / driver pay
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Settlement {
+  id              Int      @id @default(autoincrement())
+  driverId        Int
+  periodStart     DateTime
+  periodEnd       DateTime
+  // status: "DRAFT" | "FINALIZED" | "PAID"
+  status          String   @default("DRAFT")
+  totalGross      Float    @default(0)
+  totalDriverPay  Float    @default(0)
+  totalCompanyKeep Float   @default(0)
+  paidAt          DateTime?
+  createdAt       DateTime @default(now())
+
+  driver Driver           @relation(fields: [driverId], references: [id], onDelete: Restrict)
+  items  SettlementItem[]
+}
+
+model SettlementItem {
+  id           Int   @id @default(autoincrement())
+  settlementId Int
+  loadId       Int   @unique
+  grossRate    Float
+  splitPct     Float
+  driverPay    Float
+  companyKeep  Float
+
+  settlement Settlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  load       Load       @relation(fields: [loadId], references: [id])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Invoicing & payments
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Invoice {
+  id            Int      @id @default(autoincrement())
+  invoiceNumber String   @unique
+  loadId        Int      @unique
+  brokerId      Int?
+  amount        Float
+  issueDate     DateTime @default(now())
+  dueDate       DateTime
+  // status: "DRAFT" | "SENT" | "PAID" | "OVERDUE" | "WRITTEN_OFF"
+  status        String   @default("DRAFT")
+  paidAt        DateTime?
+  // Cash actually collected (full payment, partial, or bond/insurance recovery).
+  amountPaid    Float    @default(0)
+  // Write-off (uncollectible bad debt, e.g. broker bankruptcy). amount - amountPaid = loss.
+  writtenOffAt  DateTime?
+  writeOffReason String?
+  // Optional factoring
+  factored          Boolean @default(false)
+  factoringCompany  String?
+  factoringAdvancePct Float?
+  notes         String?
+  createdAt     DateTime @default(now())
+
+  load   Load    @relation(fields: [loadId], references: [id])
+  broker Broker? @relation(fields: [brokerId], references: [id])
+
+  @@index([status])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Documents (auto-filed per load)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Document {
+  id         Int      @id @default(autoincrement())
+  loadId     Int?
+  // type: "RATE_CON" | "BOL" | "POD" | "INVOICE" | "OTHER"
+  type       String   @default("OTHER")
+  fileName   String
+  storedName String   // name on disk under /public/uploads
+  url        String   // public URL path
+  mimeType   String?
+  sizeBytes  Int?
+  notes      String?
+  uploadedAt DateTime @default(now())
+
+  load Load? @relation(fields: [loadId], references: [id])
+
+  @@index([loadId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Compliance
+// ─────────────────────────────────────────────────────────────────────────────
+
+model IftaMile {
+  id     Int    @id @default(autoincrement())
+  loadId Int
+  state  String
+  miles  Float
+
+  load Load @relation(fields: [loadId], references: [id], onDelete: Cascade)
+
+  @@index([loadId])
+  @@index([state])
+}
+
+model MaintenanceRecord {
+  id              Int      @id @default(autoincrement())
+  truckId         Int
+  // type: "PM" | "REPAIR" | "INSPECTION" | "TIRE" | "OTHER"
+  type            String   @default("PM")
+  description     String
+  serviceDate     DateTime
+  odometer        Int?
+  cost            Float    @default(0)
+  nextDueDate     DateTime?
+  nextDueOdometer Int?
+  createdAt       DateTime @default(now())
+
+  truck Truck @relation(fields: [truckId], references: [id], onDelete: Cascade)
+
+  @@index([truckId])
+}
+
+// Generic compliance document expirations (CDL/med-card live on Driver, insurance
+// on Truck/Company, but this captures anything else with a reminder window).
+model ComplianceDoc {
+  id          Int      @id @default(autoincrement())
+  // entityType: "DRIVER" | "TRUCK" | "COMPANY"
+  entityType  String
+  entityId    Int?
+  // docType: "CDL" | "MEDICAL_CARD" | "INSURANCE" | "REGISTRATION" | "IFTA" | "OTHER"
+  docType     String
+  label       String?
+  expiresAt   DateTime
+  reminderDays Int     @default(30)
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Notifications (always logged on-screen; email/SMS sent when keys present)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Notification {
+  id          Int      @id @default(autoincrement())
+  // channel: "ONSCREEN" | "EMAIL" | "SMS"
+  channel     String   @default("ONSCREEN")
+  // status: "LOGGED" | "SENT" | "FAILED"
+  status      String   @default("LOGGED")
+  recipient   String?
+  subject     String
+  body        String
+  relatedType String?  // e.g. "QUOTE", "LOAD", "INVOICE"
+  relatedId   Int?
+  error       String?
+  readAt      DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([readAt])
+  @@index([createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FUTURE BROKERAGE — placeholder entities only (no UI built yet).
+// Present now so switching on the brokerage side later needs no schema rewrite.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Shipper {
+  id          Int      @id @default(autoincrement())
+  companyName String
+  contactName String?
+  email       String?
+  phone       String?
+  addressLine1 String?
+  city        String?
+  state       String?
+  zip         String?
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  postedLoads PostedLoad[]
+}
+
+model ExternalCarrier {
+  id              Int      @id @default(autoincrement())
+  companyName     String
+  mcNumber        String?
+  dotNumber       String?
+  contactName     String?
+  email           String?
+  phone           String?
+  // authorityStatus: "ACTIVE" | "INACTIVE" | "UNKNOWN"
+  authorityStatus String   @default("UNKNOWN")
+  insuranceOnFile Boolean  @default(false)
+  insuranceExpiresAt DateTime?
+  // vettingStatus: "NEW" | "VETTED" | "REJECTED"
+  vettingStatus   String   @default("NEW")
+  // accessTier: "SELF_SERVE" | "GATED"  (tiered access to the loads board)
+  accessTier      String   @default("GATED")
+  notes           String?
+  createdAt       DateTime @default(now())
+
+  postedLoads PostedLoad[]
+}
+
+model PostedLoad {
+  id            Int      @id @default(autoincrement())
+  shipperId     Int?
+  carrierId     Int?
+  originCity    String
+  originState   String
+  destCity      String
+  destState     String
+  equipmentType String   @default("DRY_VAN")
+  weightLbs     Int?
+  shipperRate   Float    // what the shipper pays us
+  postedRate    Float    // what we offer the covering carrier
+  brokerMargin  Float    @default(0) // shipperRate - postedRate
+  // status: "POSTED" | "COVERED" | "DELIVERED" | "INVOICED" | "PAID"
+  status        String   @default("POSTED")
+  createdAt     DateTime @default(now())
+
+  shipper Shipper?         @relation(fields: [shipperId], references: [id])
+  carrier ExternalCarrier? @relation(fields: [carrierId], references: [id])
+}
